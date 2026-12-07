@@ -1,23 +1,22 @@
 # agents/camera_utils.py
 
+import gc
 import logging
+import os
 import threading
 import time
 from pathlib import Path
 import cv2
-import torch
 from django.conf import settings
-from ultralytics import YOLO
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 # Configuration du logger
 logger = logging.getLogger(__name__)
 
 # Configuration du chemin de base du projet
 BASE_DIR = Path(__file__).resolve().parent.parent
-
-# Vérification de la disponibilité d'un GPU
-device = 'cuda' if torch.cuda.is_available() else 'cpu'
-logger.info(f'Utilisation du device: {device}')
 
 # Recherche du modèle YOLO dans plusieurs emplacements possibles
 MODEL_PATHS = [
@@ -28,18 +27,56 @@ MODEL_PATHS = [
 ]
 
 model = None
-for path in MODEL_PATHS:
-    if path and path.exists():
-        try:
-            model = YOLO(str(path)).to(device)
-            logger.info(f'Modèle YOLO chargé avec succès depuis: {path}')
-            break
-        except Exception as e:
-            logger.error(f'Erreur lors du chargement du modèle depuis {path}: {e}')
+_torch_module = None
+_model_loaded = False
+_model_lock = threading.Lock()
+_predict_lock = threading.Lock()
 
-if model is None:
-    logger.warning('Modèle YOLO non trouvé. La détection d\'objets sera désactivée.')
-    logger.warning(f'Chemins vérifiés: {MODEL_PATHS}')
+
+def _get_model():
+    """Lazy-load PyTorch and YOLO model once on first stream to stay within 512MB RAM."""
+    global model, _torch_module, _model_loaded
+    if _model_loaded:
+        return model, _torch_module
+
+    with _model_lock:
+        if _model_loaded:
+            return model, _torch_module
+        try:
+            import torch
+            from ultralytics import YOLO
+
+            try:
+                torch.set_num_threads(1)
+                torch.set_num_interop_threads(1)
+            except Exception:
+                pass
+
+            device = 'cuda' if torch.cuda.is_available() else 'cpu'
+            logger.info(f'Utilisation du device: {device}')
+
+            for path in MODEL_PATHS:
+                if path and path.exists():
+                    try:
+                        model = YOLO(str(path)).to(device)
+                        logger.info(f'Modèle YOLO chargé avec succès depuis: {path}')
+                        break
+                    except Exception as e:
+                        logger.error(f'Erreur lors du chargement du modèle depuis {path}: {e}')
+
+            if model is None:
+                logger.warning("Modèle YOLO non trouvé. La détection d'objets sera désactivée.")
+                logger.warning(f'Chemins vérifiés: {MODEL_PATHS}')
+
+            _torch_module = torch
+        except Exception as e:
+            logger.error(f"Erreur lors de l'initialisation PyTorch/YOLO: {e}")
+            model = None
+            _torch_module = None
+        finally:
+            _model_loaded = True
+
+    return model, _torch_module
 
 
 active_cameras = {}
@@ -113,6 +150,7 @@ class VideoCamera:
             active_cameras[self.cam_id] = self
 
         self.video = cv2.VideoCapture(video_source)
+        self.video.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self.fps = self.video.get(cv2.CAP_PROP_FPS) or 25.0
         if self.fps <= 0 or self.fps > 120:
             self.fps = 25.0
@@ -120,6 +158,7 @@ class VideoCamera:
         self.grabbed, raw_frame = self.video.read()
         self.frame = self._resize_if_needed(raw_frame) if self.grabbed and raw_frame is not None else None
         self.running = True
+        self._frame_counter = 0
         
         # Quản lý tự động kết nối lại
         self.reconnect_attempts = 0
@@ -137,7 +176,7 @@ class VideoCamera:
         if frame is None:
             return None
         h, w = frame.shape[:2]
-        max_w, max_h = 1280, 720
+        max_w, max_h = 854, 480
         if w > max_w or h > max_h:
             scale = min(max_w / w, max_h / h)
             new_w, new_h = int(w * scale), int(h * scale)
@@ -329,28 +368,36 @@ class VideoCamera:
                 self.consecutive_detection_frames = 0
             self.last_video_sec = video_sec
 
-            if model:
+            yolo_model, torch_mod = _get_model()
+            if yolo_model and torch_mod:
                 min_conf = min(self.fire_conf, self.smoke_conf)
-                results = model.predict(frame_to_process, conf=min_conf, verbose=False)
-                res_plotted = results[0].plot()
-                boxes = results[0].boxes
+                with _predict_lock, torch_mod.no_grad():
+                    results = yolo_model.predict(frame_to_process, conf=min_conf, imgsz=416, verbose=False)
+                    res_plotted = results[0].plot()
+                    boxes = results[0].boxes
 
-                has_fire = False
-                has_smoke = False
-                max_fire_conf = 0.0
-                max_smoke_conf = 0.0
+                    has_fire = False
+                    has_smoke = False
+                    max_fire_conf = 0.0
+                    max_smoke_conf = 0.0
 
-                for b in boxes:
-                    c_id = int(b.cls[0].item())
-                    c_name = str(model.names.get(c_id, '')).lower()
-                    c_conf = float(b.conf[0].item())
+                    for b in boxes:
+                        c_id = int(b.cls[0].item())
+                        c_name = str(yolo_model.names.get(c_id, '')).lower()
+                        c_conf = float(b.conf[0].item())
 
-                    if 'fire' in c_name and c_conf >= self.fire_conf:
-                        has_fire = True
-                        max_fire_conf = max(max_fire_conf, c_conf)
-                    elif 'smoke' in c_name and c_conf >= self.smoke_conf:
-                        has_smoke = True
-                        max_smoke_conf = max(max_smoke_conf, c_conf)
+                        if 'fire' in c_name and c_conf >= self.fire_conf:
+                            has_fire = True
+                            max_fire_conf = max(max_fire_conf, c_conf)
+                        elif 'smoke' in c_name and c_conf >= self.smoke_conf:
+                            has_smoke = True
+                            max_smoke_conf = max(max_smoke_conf, c_conf)
+
+                    del results
+
+                self._frame_counter = getattr(self, '_frame_counter', 0) + 1
+                if self._frame_counter % 30 == 0:
+                    gc.collect()
 
                 is_detected_in_frame = has_fire or has_smoke
 
@@ -472,6 +519,7 @@ class VideoCamera:
                 self.video.release()
             video_source, self.is_file = _resolve_video_source(self.rtsp_url)
             self.video = cv2.VideoCapture(video_source)
+            self.video.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             grabbed, frame = self.video.read()
             if grabbed:
                 logger.info(f'Reconnexion réussie pour {self.cam_name}')
