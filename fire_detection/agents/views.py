@@ -260,7 +260,6 @@ def stream_superviseur(request, zone_id):
         'ai_settings': ai_settings,
     })
 
-@gzip.gzip_page
 @login_required
 def video_feed(request, cam_id):
     """

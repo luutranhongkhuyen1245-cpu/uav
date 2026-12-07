@@ -45,6 +45,33 @@ if model is None:
 active_cameras = {}
 active_fire_states = {}  # Lưu trữ cam_id: timestamp lần cuối phát hiện lửa/khói (debounce)
 
+def _resolve_video_source(raw_url):
+    """Resolve local file paths across fire_detection/ and parent repo dir, or return stream URL/index."""
+    clean_url = str(raw_url).strip().strip('"').strip("'")
+    if clean_url.isdigit():
+        return int(clean_url), False
+
+    lower_url = clean_url.lower()
+    if lower_url.startswith(('rtsp://', 'rtsps://', 'http://', 'https://', 'rtmp://')):
+        return clean_url, False
+
+    video_exts = {'.mp4', '.avi', '.mkv', '.mov', '.wmv', '.flv', '.m4v'}
+    filename = Path(clean_url.replace('\\', '/')).name
+    candidates = [
+        Path(clean_url),
+        BASE_DIR / clean_url,
+        BASE_DIR.parent / clean_url,
+        BASE_DIR / filename,
+        BASE_DIR.parent / filename,
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate.resolve()), True
+
+    is_file = Path(clean_url).suffix.lower() in video_exts
+    return clean_url, is_file
+
+
 class VideoCamera:
     """
     Quản lý luồng video camera UAV với mô hình phát hiện lửa/khói YOLO.
@@ -78,17 +105,13 @@ class VideoCamera:
         self.current_incident_label = ''
         self.start_wall_time = time.time()
 
-        if isinstance(self.rtsp_url, str):
-            self.rtsp_url = self.rtsp_url.strip().strip('"').strip("'")
-            p = Path(self.rtsp_url)
-            self.is_file = p.suffix.lower() in ['.mp4', '.avi', '.mkv', '.mov', '.wmv', '.flv', '.m4v'] or p.is_file()
-        else:
-            self.is_file = False
-        
+        video_source, self.is_file = _resolve_video_source(self.rtsp_url)
+        if isinstance(video_source, str):
+            self.rtsp_url = video_source
+
         if self.cam_id:
             active_cameras[self.cam_id] = self
 
-        video_source = int(self.rtsp_url) if str(self.rtsp_url).isdigit() else self.rtsp_url
         self.video = cv2.VideoCapture(video_source)
         self.fps = self.video.get(cv2.CAP_PROP_FPS) or 25.0
         if self.fps <= 0 or self.fps > 120:
@@ -447,8 +470,7 @@ class VideoCamera:
         try:
             if self.video.isOpened():
                 self.video.release()
-            clean_url = str(self.rtsp_url).strip().strip('"').strip("'")
-            video_source = int(clean_url) if clean_url.isdigit() else clean_url
+            video_source, self.is_file = _resolve_video_source(self.rtsp_url)
             self.video = cv2.VideoCapture(video_source)
             grabbed, frame = self.video.read()
             if grabbed:
