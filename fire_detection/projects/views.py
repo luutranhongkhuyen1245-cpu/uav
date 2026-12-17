@@ -36,23 +36,19 @@ def create_project(request):
 def add_zone(request, project_id):
     """
     View to add a zone (polygon) to a project.
-    Hỗ trợ cả Chỉ huy bay (Supervisor) và Quản trị viên (Admin).
-    Supervisor có thể phân vùng cho dự án của mình hoặc dự án do Admin tạo.
+    Chỉ dành cho Điều phối viên giám sát (Supervisor).
     """
-    if request.user.user_type not in [CustomUser.USER_TYPE_SUPERVISOR, CustomUser.USER_TYPE_ADMIN]:
-        return HttpResponseForbidden("Truy cập bị từ chối: Yêu cầu quyền Điều phối viên giám sát hoặc Quản trị viên hệ thống.")
+    if request.user.user_type != CustomUser.USER_TYPE_SUPERVISOR:
+        return HttpResponseForbidden("Truy cập bị từ chối: Chỉ Điều phối viên giám sát (Supervisor) mới có quyền thiết lập phân khu.")
     
-    if request.user.user_type == CustomUser.USER_TYPE_ADMIN:
-        projet_instance = get_object_or_404(Project, id=project_id)
-    else:
-        projet_instance = Project.objects.filter(
-            Q(id=project_id) & (Q(supervisor=request.user) | Q(supervisor__isnull=True))
-        ).first()
-        if not projet_instance:
-            projet_instance = get_object_or_404(Project, id=project_id)
-        if projet_instance.supervisor is None:
-            projet_instance.supervisor = request.user
-            projet_instance.save(update_fields=['supervisor'])
+    projet_instance = Project.objects.filter(
+        Q(id=project_id) & (Q(supervisor=request.user) | Q(supervisor__isnull=True))
+    ).first()
+    if not projet_instance:
+        return HttpResponseForbidden("Bạn không có quyền thiết lập phân khu cho dự án của Điều phối viên khác.")
+    if projet_instance.supervisor is None:
+        projet_instance.supervisor = request.user
+        projet_instance.save(update_fields=['supervisor'])
             
     zones = Zone.objects.filter(name_project=projet_instance)
     
@@ -164,10 +160,10 @@ def add_zone(request, project_id):
 def add_cam(request, name_zone):
     """
     Thêm Camera UAV vào một vùng tuần tra cụ thể hoặc chọn bất kỳ phân khu nào trong dự án.
-    Hỗ trợ tìm kiếm theo ID vùng hoặc Tên vùng an toàn cho Chỉ huy bay.
+    Chỉ dành cho Điều phối viên giám sát (Supervisor).
     """
-    if request.user.user_type not in [CustomUser.USER_TYPE_SUPERVISOR, CustomUser.USER_TYPE_ADMIN]:
-        return HttpResponseForbidden("Truy cập bị từ chối: Yêu cầu quyền Điều phối viên giám sát hoặc Quản trị viên hệ thống.")
+    if request.user.user_type != CustomUser.USER_TYPE_SUPERVISOR:
+        return HttpResponseForbidden("Truy cập bị từ chối: Chỉ Điều phối viên giám sát (Supervisor) mới có quyền cấu hình Camera UAV.")
     
     # Tìm kiếm theo Zone_ID nếu là số, hoặc theo Tên vùng
     if str(name_zone).isdigit():
@@ -364,7 +360,7 @@ def toggle_patrol_status(request, project_id):
     Chỉ huy bay (Supervisor) bật / tạm dừng ca bay tuần tra Live cho dự án.
     Quản trị viên (Admin) chỉ xem tiến độ, không trực tiếp vận hành ca bay tuần tra thực địa.
     """
-    if request.user.user_type != CustomUser.USER_TYPE_SUPERVISOR and not request.user.is_superuser:
+    if request.user.user_type != CustomUser.USER_TYPE_SUPERVISOR:
         messages.error(request, "Chỉ Điều phối viên giám sát phụ trách mới có quyền điều hành ca bay tuần tra.")
         return HttpResponseForbidden("Chỉ Điều phối viên giám sát phụ trách mới có quyền điều hành ca bay tuần tra.")
 
@@ -405,20 +401,17 @@ def toggle_patrol_status(request, project_id):
 
 @login_required
 def project_detail(request, project_id):
-    if request.user.user_type not in [CustomUser.USER_TYPE_SUPERVISOR, CustomUser.USER_TYPE_ADMIN]:
-        return HttpResponseForbidden("Truy cập bị từ chối: Yêu cầu quyền Điều phối viên giám sát hoặc Quản trị viên hệ thống.")
+    if request.user.user_type != CustomUser.USER_TYPE_SUPERVISOR:
+        return HttpResponseForbidden("Truy cập bị từ chối: Chỉ Điều phối viên giám sát (Supervisor) mới có quyền xem chi tiết và điều phối dự án.")
     
-    if request.user.user_type == CustomUser.USER_TYPE_ADMIN:
-        project = get_object_or_404(Project, id=project_id)
-    else:
-        project = Project.objects.filter(
-            Q(id=project_id) & (Q(supervisor=request.user) | Q(supervisor__isnull=True))
-        ).first()
-        if not project:
-            project = get_object_or_404(Project, id=project_id)
-        if project.supervisor is None:
-            project.supervisor = request.user
-            project.save(update_fields=['supervisor'])
+    project = Project.objects.filter(
+        Q(id=project_id) & (Q(supervisor=request.user) | Q(supervisor__isnull=True))
+    ).first()
+    if not project:
+        return HttpResponseForbidden("Bạn không có quyền truy cập chi tiết dự án của Điều phối viên khác.")
+    if project.supervisor is None:
+        project.supervisor = request.user
+        project.save(update_fields=['supervisor'])
     
     # Get all project zones with their cameras and assigned agents
     zones = Zone.objects.filter(name_project=project).prefetch_related('cameras', 'assigned_agents', 'assigned_agents__user')
@@ -458,11 +451,12 @@ def project_detail(request, project_id):
 def assign_zone_agents(request, zone_id):
     """
     Phân công hoặc cập nhật danh sách Chuyên viên vận hành UAV cho từng Phân khu (Zone) cụ thể.
+    Chỉ dành cho Điều phối viên giám sát (Supervisor).
     """
     from agents.models import AgentProfile
 
-    if request.user.user_type not in [CustomUser.USER_TYPE_SUPERVISOR, CustomUser.USER_TYPE_ADMIN]:
-        return HttpResponseForbidden("Truy cập bị từ chối: Yêu cầu quyền Điều phối viên giám sát hoặc Quản trị viên hệ thống.")
+    if request.user.user_type != CustomUser.USER_TYPE_SUPERVISOR:
+        return HttpResponseForbidden("Truy cập bị từ chối: Chỉ Điều phối viên giám sát (Supervisor) mới có quyền phân công Người vận hành UAV.")
 
     zone = get_object_or_404(Zone.objects.select_related('name_project'), Zone_ID=zone_id)
     project = zone.name_project
@@ -507,8 +501,6 @@ def switch_active_camera(request, zone_id, cam_id):
     if request.user.user_type == CustomUser.USER_TYPE_AGENT:
         if zone.assigned_agents.filter(user=request.user).exists():
             has_permission = True
-    elif request.user.user_type == CustomUser.USER_TYPE_ADMIN:
-        has_permission = True
 
     if not has_permission:
         err_msg = 'Chỉ Người vận hành UAV (Agent) phụ trách phân khu mới có quyền chọn cất cánh và chuyển đổi UAV.'
@@ -552,21 +544,19 @@ def switch_active_camera(request, zone_id, cam_id):
 def assign_agents(request, project_id):
     """
     Phân công nhanh Người vận hành UAV cho toàn bộ các phân khu của Dự án tuần tra.
+    Chỉ dành cho Điều phối viên giám sát (Supervisor).
     """
-    if request.user.user_type not in [CustomUser.USER_TYPE_SUPERVISOR, CustomUser.USER_TYPE_ADMIN]:
-        return HttpResponseForbidden("Truy cập bị từ chối: Yêu cầu quyền Điều phối viên giám sát hoặc Quản trị viên hệ thống.")
+    if request.user.user_type != CustomUser.USER_TYPE_SUPERVISOR:
+        return HttpResponseForbidden("Truy cập bị từ chối: Chỉ Điều phối viên giám sát (Supervisor) mới có quyền phân công Người vận hành UAV.")
         
-    if request.user.user_type == CustomUser.USER_TYPE_ADMIN:
-        project = get_object_or_404(Project, id=project_id)
-    else:
-        project = Project.objects.filter(
-            Q(id=project_id) & (Q(supervisor=request.user) | Q(supervisor__isnull=True))
-        ).first()
-        if not project:
-            project = get_object_or_404(Project, id=project_id)
-        if project.supervisor is None:
-            project.supervisor = request.user
-            project.save(update_fields=['supervisor'])
+    project = Project.objects.filter(
+        Q(id=project_id) & (Q(supervisor=request.user) | Q(supervisor__isnull=True))
+    ).first()
+    if not project:
+        return HttpResponseForbidden("Bạn không có quyền phân công cho dự án của Điều phối viên khác.")
+    if project.supervisor is None:
+        project.supervisor = request.user
+        project.save(update_fields=['supervisor'])
         
     if request.method == 'POST':
         selected_agent_ids = request.POST.getlist('agent_ids')

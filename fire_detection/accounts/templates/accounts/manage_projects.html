@@ -205,12 +205,9 @@
                                 </small>
                             </td>
                             
-                            <!-- Actions (Admin: Xem, Sửa metadata, Xóa) -->
+                            <!-- Actions (Admin: Sửa metadata, Xóa) -->
                             <td class="px-3 py-3 text-nowrap">
                                 <div class="btn-group btn-group-sm" role="group">
-                                    <a href="{% url 'projects:project_detail' project.id %}" class="btn btn-outline-primary" title="Xem chi tiết dự án">
-                                        <i class="bi bi-eye"></i>
-                                    </a>
                                     <a href="?edit={{ project.id }}&sort={{ sort }}&search={{ search }}" class="btn btn-outline-secondary" title="Chỉnh sửa thông tin dự án">
                                         <i class="bi bi-pencil"></i>
                                     </a>
