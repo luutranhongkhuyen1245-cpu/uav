@@ -1,0 +1,48 @@
+name: CI - Fire Detection UAV
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    name: Check, Migrate & Test (Django)
+    runs-on: ubuntu-latest
+
+    env:
+      DEBUG: "True"
+      DJANGO_SECRET_KEY: "ci-test-secret-key"
+      ALLOWED_HOSTS: "localhost,127.0.0.1,testserver"
+      DB_ENGINE: "django.db.backends.sqlite3"
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install CI dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "Django>=5.0" "python-dotenv>=1.0.0" "whitenoise>=6.6.0" "dj-database-url>=2.1.0" "opencv-python-headless>=4.8.0" "pillow>=10.0.0"
+
+      - name: Check Python syntax
+        run: python -m compileall -q fire_detection
+
+      - name: Django system check
+        run: python fire_detection/manage.py check
+
+      - name: Collect static files
+        run: python fire_detection/manage.py collectstatic --no-input
+
+      - name: Run database migrations
+        run: python fire_detection/manage.py migrate --no-input
+
+      - name: Run automated tests
+        run: python fire_detection/manage.py test accounts agents projects --verbosity=2
