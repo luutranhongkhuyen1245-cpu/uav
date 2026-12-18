@@ -7,7 +7,6 @@ import threading
 import time
 from pathlib import Path
 import cv2
-import numpy as np
 from django.conf import settings
 
 os.environ.setdefault("OMP_NUM_THREADS", "1")
@@ -15,13 +14,6 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 # Configuration du logger
 logger = logging.getLogger(__name__)
-
-IS_RENDER = bool(os.environ.get("RENDER"))
-
-# Mặc định luôn dùng mô hình YOLO (fire_smoke_best.pt) trên cả local và Render.
-# Có thể chuyển sang 'opencv' bằng biến môi trường DETECTOR_MODE=opencv nếu cần.
-DETECTOR_MODE = os.environ.get("DETECTOR_MODE", "yolo").strip().lower()
-logger.info(f"Chế độ phát hiện lửa/khói đang dùng: {DETECTOR_MODE} (Render={IS_RENDER})")
 
 # Configuration du chemin de base du projet
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -39,96 +31,6 @@ _torch_module = None
 _model_loaded = False
 _model_lock = threading.Lock()
 _predict_lock = threading.Lock()
-
-
-def _detect_fire_smoke_opencv(frame_bgr, fire_conf=0.45, smoke_conf=0.35):
-    """
-    Bộ phát hiện lửa/khói siêu nhẹ bằng OpenCV (không nạp PyTorch/YOLO),
-    giữ mức RAM ~120MB để stream video mượt trên gói Render Free 512MB.
-    """
-    annotated = frame_bgr.copy()
-    h, w = annotated.shape[:2]
-    frame_area = float(max(1, h * w))
-
-    blurred = cv2.GaussianBlur(annotated, (7, 7), 0)
-    hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
-
-    # 1. Nhận diện vùng lửa (màu đỏ/cam/vàng sáng có độ bão hòa cao)
-    fire_mask1 = cv2.inRange(hsv, np.array([0, 120, 180]), np.array([35, 255, 255]))
-    fire_mask2 = cv2.inRange(hsv, np.array([165, 120, 180]), np.array([180, 255, 255]))
-    fire_mask = cv2.bitwise_or(fire_mask1, fire_mask2)
-
-    kernel = np.ones((5, 5), np.uint8)
-    fire_mask = cv2.morphologyEx(fire_mask, cv2.MORPH_OPEN, kernel)
-    fire_mask = cv2.dilate(fire_mask, kernel, iterations=2)
-
-    has_fire = False
-    max_fire_conf = 0.0
-    min_fire_area = max(250.0, frame_area * 0.0015)
-
-    contours, _ = cv2.findContours(fire_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    for cnt in sorted(contours, key=cv2.contourArea, reverse=True)[:5]:
-        area = cv2.contourArea(cnt)
-        if area < min_fire_area:
-            continue
-        x, y, bw, bh = cv2.boundingRect(cnt)
-        roi_v = hsv[y:y + bh, x:x + bw, 2]
-        brightness_score = float(np.mean(roi_v)) / 255.0 if roi_v.size else 0.7
-        area_bonus = min(0.25, (area / frame_area) * 4.0)
-        conf = round(min(0.97, 0.45 + 0.35 * brightness_score + area_bonus), 2)
-        if conf >= fire_conf:
-            has_fire = True
-            max_fire_conf = max(max_fire_conf, conf)
-            cv2.rectangle(annotated, (x, y), (x + bw, y + bh), (0, 0, 255), 2)
-            cv2.putText(
-                annotated,
-                f"Fire {conf:.2f}",
-                (x, max(20, y - 6)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (0, 0, 255),
-                2,
-                cv2.LINE_AA,
-            )
-
-    # 2. Nhận diện vùng khói (khói xám đậm/trắng sáng và khói ngả nâu/cam gần lửa, loại trừ vùng lửa)
-    smoke_gray = cv2.inRange(hsv, np.array([0, 0, 60]), np.array([180, 75, 245]))
-    smoke_warm = cv2.inRange(hsv, np.array([5, 40, 70]), np.array([38, 120, 235]))
-    smoke_mask = cv2.bitwise_or(smoke_gray, smoke_warm)
-    smoke_mask = cv2.bitwise_and(smoke_mask, cv2.bitwise_not(fire_mask))
-    smoke_mask = cv2.morphologyEx(smoke_mask, cv2.MORPH_OPEN, kernel)
-    smoke_mask = cv2.dilate(smoke_mask, kernel, iterations=2)
-
-    has_smoke = False
-    max_smoke_conf = 0.0
-    min_smoke_area = max(900.0, frame_area * 0.008)
-
-    s_contours, _ = cv2.findContours(smoke_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    for cnt in sorted(s_contours, key=cv2.contourArea, reverse=True)[:4]:
-        area = cv2.contourArea(cnt)
-        if area < min_smoke_area:
-            continue
-        x, y, bw, bh = cv2.boundingRect(cnt)
-        area_ratio = area / frame_area
-        if area_ratio > 0.70:
-            continue
-        conf = round(min(0.92, 0.40 + min(0.52, area_ratio * 2.2)), 2)
-        if conf >= smoke_conf:
-            has_smoke = True
-            max_smoke_conf = max(max_smoke_conf, conf)
-            cv2.rectangle(annotated, (x, y), (x + bw, y + bh), (255, 165, 0), 2)
-            cv2.putText(
-                annotated,
-                f"Smoke {conf:.2f}",
-                (x, max(20, y - 6)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (255, 165, 0),
-                2,
-                cv2.LINE_AA,
-            )
-
-    return annotated, has_fire, has_smoke, max_fire_conf, max_smoke_conf
 
 
 def _get_model():
@@ -274,7 +176,7 @@ class VideoCamera:
         if frame is None:
             return None
         h, w = frame.shape[:2]
-        max_w, max_h = (640, 360) if IS_RENDER else (854, 480)
+        max_w, max_h = 854, 480
         if w > max_w or h > max_h:
             scale = min(max_w / w, max_h / h)
             new_w, new_h = int(w * scale), int(h * scale)
@@ -466,64 +368,36 @@ class VideoCamera:
                 self.consecutive_detection_frames = 0
             self.last_video_sec = video_sec
 
-            has_fire = False
-            has_smoke = False
-            max_fire_conf = 0.0
-            max_smoke_conf = 0.0
-            detection_active = False
+            yolo_model, torch_mod = _get_model()
+            if yolo_model and torch_mod:
+                min_conf = min(self.fire_conf, self.smoke_conf)
+                with _predict_lock, torch_mod.no_grad():
+                    results = yolo_model.predict(frame_to_process, conf=min_conf, imgsz=416, verbose=False)
+                    res_plotted = results[0].plot()
+                    boxes = results[0].boxes
 
-            if DETECTOR_MODE == "opencv":
-                res_plotted, has_fire, has_smoke, max_fire_conf, max_smoke_conf = _detect_fire_smoke_opencv(
-                    frame_to_process,
-                    fire_conf=self.fire_conf,
-                    smoke_conf=self.smoke_conf,
-                )
-                detection_active = True
-            else:
-                yolo_model, torch_mod = _get_model()
-                if yolo_model and torch_mod:
-                    min_conf = min(self.fire_conf, self.smoke_conf)
-                    infer_size = 320 if IS_RENDER else 416
-                    res_plotted = frame_to_process.copy()
-                    with _predict_lock, torch_mod.no_grad():
-                        results = yolo_model.predict(frame_to_process, conf=min_conf, imgsz=infer_size, verbose=False)
-                        boxes = results[0].boxes
+                    has_fire = False
+                    has_smoke = False
+                    max_fire_conf = 0.0
+                    max_smoke_conf = 0.0
 
-                        for b in boxes:
-                            c_id = int(b.cls[0].item())
-                            raw_name = str(yolo_model.names.get(c_id, ''))
-                            c_name = raw_name.lower()
-                            c_conf = float(b.conf[0].item())
-                            x1, y1, x2, y2 = [int(v) for v in b.xyxy[0].tolist()]
+                    for b in boxes:
+                        c_id = int(b.cls[0].item())
+                        c_name = str(yolo_model.names.get(c_id, '')).lower()
+                        c_conf = float(b.conf[0].item())
 
-                            if 'fire' in c_name and c_conf >= self.fire_conf:
-                                has_fire = True
-                                max_fire_conf = max(max_fire_conf, c_conf)
-                                cv2.rectangle(res_plotted, (x1, y1), (x2, y2), (0, 0, 255), 2)
-                                cv2.putText(
-                                    res_plotted, f"Fire {c_conf:.2f}", (x1, max(20, y1 - 6)),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2, cv2.LINE_AA
-                                )
-                            elif 'smoke' in c_name and c_conf >= self.smoke_conf:
-                                has_smoke = True
-                                max_smoke_conf = max(max_smoke_conf, c_conf)
-                                cv2.rectangle(res_plotted, (x1, y1), (x2, y2), (255, 165, 0), 2)
-                                cv2.putText(
-                                    res_plotted, f"Smoke {c_conf:.2f}", (x1, max(20, y1 - 6)),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 165, 0), 2, cv2.LINE_AA
-                                )
+                        if 'fire' in c_name and c_conf >= self.fire_conf:
+                            has_fire = True
+                            max_fire_conf = max(max_fire_conf, c_conf)
+                        elif 'smoke' in c_name and c_conf >= self.smoke_conf:
+                            has_smoke = True
+                            max_smoke_conf = max(max_smoke_conf, c_conf)
 
-                        del results
+                    del results
 
-                    self._frame_counter = getattr(self, '_frame_counter', 0) + 1
-                    gc_interval = 15 if IS_RENDER else 30
-                    if self._frame_counter % gc_interval == 0:
-                        gc.collect()
-                    detection_active = True
-                else:
-                    res_plotted = frame_to_process
-
-            if detection_active:
+                self._frame_counter = getattr(self, '_frame_counter', 0) + 1
+                if self._frame_counter % 30 == 0:
+                    gc.collect()
 
                 is_detected_in_frame = has_fire or has_smoke
 
@@ -576,8 +450,10 @@ class VideoCamera:
                         if self.cam_id and self.cam_id in active_fire_states:
                             if time.time() - active_fire_states.get(self.cam_id, 0) > 5.0:
                                 active_fire_states.pop(self.cam_id, None)
+            else:
+                res_plotted = frame_to_process
 
-            _, jpeg = cv2.imencode('.jpg', res_plotted, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            _, jpeg = cv2.imencode('.jpg', res_plotted, [cv2.IMWRITE_JPEG_QUALITY, 80])
             return jpeg.tobytes()
 
         except Exception as e:

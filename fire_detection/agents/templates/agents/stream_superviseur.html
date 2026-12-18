@@ -266,21 +266,19 @@
         // Tự động kiểm tra và ẩn overlay khi luồng video đã bắt đầu nhận dữ liệu
         document.addEventListener("DOMContentLoaded", function() {
             document.querySelectorAll('.stream-img').forEach(function(img) {
-                const id = img.getAttribute('data-cam-id');
-                if (img.complete && img.naturalWidth > 0 && id) {
-                    hideLoading(id);
-                }
                 img.addEventListener('load', function() {
+                    const id = img.getAttribute('data-cam-id');
                     if (id) hideLoading(id);
                 });
                 let checkCount = 0;
                 const timer = setInterval(function() {
                     checkCount++;
                     if (img.naturalWidth > 0) {
+                        const id = img.getAttribute('data-cam-id');
                         if (id) hideLoading(id);
                         clearInterval(timer);
                     }
-                    if (checkCount > 200) clearInterval(timer);
+                    if (checkCount > 10) clearInterval(timer);
                 }, 300);
             });
 
