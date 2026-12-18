@@ -16,14 +16,12 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 # Configuration du logger
 logger = logging.getLogger(__name__)
 
-# Chế độ phát hiện: 'auto' tự động dùng OpenCV siêu nhẹ trên Render Free (512MB RAM)
-# và dùng full YOLO ở máy local / server cấu hình cao.
-_raw_detector_mode = os.environ.get("DETECTOR_MODE", "auto").strip().lower()
-if _raw_detector_mode == "auto":
-    DETECTOR_MODE = "opencv" if os.environ.get("RENDER") else "yolo"
-else:
-    DETECTOR_MODE = _raw_detector_mode
-logger.info(f"Chế độ phát hiện lửa/khói đang dùng: {DETECTOR_MODE}")
+IS_RENDER = bool(os.environ.get("RENDER"))
+
+# Mặc định luôn dùng mô hình YOLO (fire_smoke_best.pt) trên cả local và Render.
+# Có thể chuyển sang 'opencv' bằng biến môi trường DETECTOR_MODE=opencv nếu cần.
+DETECTOR_MODE = os.environ.get("DETECTOR_MODE", "yolo").strip().lower()
+logger.info(f"Chế độ phát hiện lửa/khói đang dùng: {DETECTOR_MODE} (Render={IS_RENDER})")
 
 # Configuration du chemin de base du projet
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -276,7 +274,7 @@ class VideoCamera:
         if frame is None:
             return None
         h, w = frame.shape[:2]
-        max_w, max_h = 1280, 720
+        max_w, max_h = (640, 360) if IS_RENDER else (854, 480)
         if w > max_w or h > max_h:
             scale = min(max_w / w, max_h / h)
             new_w, new_h = int(w * scale), int(h * scale)
@@ -485,27 +483,41 @@ class VideoCamera:
                 yolo_model, torch_mod = _get_model()
                 if yolo_model and torch_mod:
                     min_conf = min(self.fire_conf, self.smoke_conf)
+                    infer_size = 320 if IS_RENDER else 416
+                    res_plotted = frame_to_process.copy()
                     with _predict_lock, torch_mod.no_grad():
-                        results = yolo_model.predict(frame_to_process, conf=min_conf, imgsz=416, verbose=False)
-                        res_plotted = results[0].plot()
+                        results = yolo_model.predict(frame_to_process, conf=min_conf, imgsz=infer_size, verbose=False)
                         boxes = results[0].boxes
 
                         for b in boxes:
                             c_id = int(b.cls[0].item())
-                            c_name = str(yolo_model.names.get(c_id, '')).lower()
+                            raw_name = str(yolo_model.names.get(c_id, ''))
+                            c_name = raw_name.lower()
                             c_conf = float(b.conf[0].item())
+                            x1, y1, x2, y2 = [int(v) for v in b.xyxy[0].tolist()]
 
                             if 'fire' in c_name and c_conf >= self.fire_conf:
                                 has_fire = True
                                 max_fire_conf = max(max_fire_conf, c_conf)
+                                cv2.rectangle(res_plotted, (x1, y1), (x2, y2), (0, 0, 255), 2)
+                                cv2.putText(
+                                    res_plotted, f"Fire {c_conf:.2f}", (x1, max(20, y1 - 6)),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2, cv2.LINE_AA
+                                )
                             elif 'smoke' in c_name and c_conf >= self.smoke_conf:
                                 has_smoke = True
                                 max_smoke_conf = max(max_smoke_conf, c_conf)
+                                cv2.rectangle(res_plotted, (x1, y1), (x2, y2), (255, 165, 0), 2)
+                                cv2.putText(
+                                    res_plotted, f"Smoke {c_conf:.2f}", (x1, max(20, y1 - 6)),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 165, 0), 2, cv2.LINE_AA
+                                )
 
                         del results
 
                     self._frame_counter = getattr(self, '_frame_counter', 0) + 1
-                    if self._frame_counter % 30 == 0:
+                    gc_interval = 15 if IS_RENDER else 30
+                    if self._frame_counter % gc_interval == 0:
                         gc.collect()
                     detection_active = True
                 else:
