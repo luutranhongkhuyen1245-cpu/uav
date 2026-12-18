@@ -273,7 +273,7 @@ class VideoCamera:
         if frame is None:
             return None
         h, w = frame.shape[:2]
-        max_w, max_h = 854, 480
+        max_w, max_h = 1280, 720
         if w > max_w or h > max_h:
             scale = min(max_w / w, max_h / h)
             new_w, new_h = int(w * scale), int(h * scale)
@@ -562,7 +562,7 @@ class VideoCamera:
                             if time.time() - active_fire_states.get(self.cam_id, 0) > 5.0:
                                 active_fire_states.pop(self.cam_id, None)
 
-            _, jpeg = cv2.imencode('.jpg', res_plotted, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            _, jpeg = cv2.imencode('.jpg', res_plotted, [cv2.IMWRITE_JPEG_QUALITY, 90])
             return jpeg.tobytes()
 
         except Exception as e:
