@@ -93,25 +93,28 @@ def _detect_fire_smoke_opencv(frame_bgr, fire_conf=0.45, smoke_conf=0.35):
                 cv2.LINE_AA,
             )
 
-    # 2. Nhận diện vùng khói (màu xám/trắng đục, độ bão hòa thấp, mật độ lớn)
-    smoke_mask = cv2.inRange(hsv, np.array([0, 0, 110]), np.array([180, 55, 225]))
+    # 2. Nhận diện vùng khói (khói xám đậm/trắng sáng và khói ngả nâu/cam gần lửa, loại trừ vùng lửa)
+    smoke_gray = cv2.inRange(hsv, np.array([0, 0, 60]), np.array([180, 75, 245]))
+    smoke_warm = cv2.inRange(hsv, np.array([5, 40, 70]), np.array([38, 120, 235]))
+    smoke_mask = cv2.bitwise_or(smoke_gray, smoke_warm)
+    smoke_mask = cv2.bitwise_and(smoke_mask, cv2.bitwise_not(fire_mask))
     smoke_mask = cv2.morphologyEx(smoke_mask, cv2.MORPH_OPEN, kernel)
     smoke_mask = cv2.dilate(smoke_mask, kernel, iterations=2)
 
     has_smoke = False
     max_smoke_conf = 0.0
-    min_smoke_area = max(2200.0, frame_area * 0.025)
+    min_smoke_area = max(900.0, frame_area * 0.008)
 
     s_contours, _ = cv2.findContours(smoke_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    for cnt in sorted(s_contours, key=cv2.contourArea, reverse=True)[:3]:
+    for cnt in sorted(s_contours, key=cv2.contourArea, reverse=True)[:4]:
         area = cv2.contourArea(cnt)
         if area < min_smoke_area:
             continue
         x, y, bw, bh = cv2.boundingRect(cnt)
         area_ratio = area / frame_area
-        if area_ratio > 0.75:
+        if area_ratio > 0.70:
             continue
-        conf = round(min(0.90, 0.42 + area_ratio * 1.4), 2)
+        conf = round(min(0.92, 0.40 + min(0.52, area_ratio * 2.2)), 2)
         if conf >= smoke_conf:
             has_smoke = True
             max_smoke_conf = max(max_smoke_conf, conf)
